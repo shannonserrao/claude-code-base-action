@@ -1,6 +1,7 @@
 import { parse as parseShellArgs } from "shell-quote";
 import type { ClaudeOptions } from "./run-claude";
 import type { Options as SdkOptions } from "@anthropic-ai/claude-agent-sdk";
+import { getContentSafetySystemPrompt } from "./content-safety";
 
 /**
  * Result of parsing ClaudeOptions for SDK usage
@@ -215,22 +216,39 @@ export function parseSdkOptions(options: ClaudeOptions): ParsedSdkOptions {
   // Set the entrypoint for Claude Code to identify this as the GitHub Action
   env.CLAUDE_CODE_ENTRYPOINT = "claude-code-github-action";
 
+  // Determine if content safety is enabled (default: true)
+  const contentSafetyEnabled = options.contentSafety !== "false";
+  const safetyPrompt = contentSafetyEnabled
+    ? getContentSafetySystemPrompt()
+    : "";
+
   // Build system prompt option - default to claude_code preset
   let systemPrompt: SdkOptions["systemPrompt"];
   if (options.systemPrompt) {
-    systemPrompt = options.systemPrompt;
+    // Custom system prompt - append safety prompt directly if enabled
+    systemPrompt = contentSafetyEnabled
+      ? `${options.systemPrompt}\n\n${safetyPrompt}`
+      : options.systemPrompt;
   } else if (options.appendSystemPrompt) {
     systemPrompt = {
       type: "preset",
       preset: "claude_code",
-      append: options.appendSystemPrompt,
+      append: contentSafetyEnabled
+        ? `${options.appendSystemPrompt}\n\n${safetyPrompt}`
+        : options.appendSystemPrompt,
     };
   } else {
     // Default to claude_code preset when no custom prompt is specified
-    systemPrompt = {
-      type: "preset",
-      preset: "claude_code",
-    };
+    systemPrompt = contentSafetyEnabled
+      ? {
+          type: "preset",
+          preset: "claude_code",
+          append: safetyPrompt,
+        }
+      : {
+          type: "preset",
+          preset: "claude_code",
+        };
   }
 
   // Build SDK options - use merged tools from both direct options and claudeArgs
