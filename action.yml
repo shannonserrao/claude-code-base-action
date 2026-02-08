@@ -149,6 +149,85 @@ runs:
           echo "$CLAUDE_DIR" >> "$GITHUB_PATH"
         fi
 
+    - name: Patch Claude Code for NixOS
+      if: inputs.path_to_claude_code_executable == ''
+      shell: bash
+      run: |
+        # Only run on NixOS where dynamically linked binaries fail due to missing FHS paths
+        if [ ! -f /etc/NIXOS ]; then
+          exit 0
+        fi
+
+        echo "NixOS detected, patching Claude Code binary for dynamic linking compatibility..."
+
+        # Ensure patchelf is available
+        if ! command -v patchelf &> /dev/null; then
+          echo "patchelf not found, attempting to install via nix-env..."
+          if command -v nix-env &> /dev/null; then
+            nix-env -iA nixpkgs.patchelf || { echo "Failed to install patchelf"; exit 1; }
+          else
+            echo "Error: patchelf is required on NixOS but could not be installed (nix-env not found)"
+            exit 1
+          fi
+        fi
+
+        # Find the Claude binary - check common install locations
+        CLAUDE_BIN=""
+        if [ -d "$HOME/.local/share/claude" ]; then
+          CLAUDE_BIN=$(find "$HOME/.local/share/claude" -name "claude" -type f -executable 2>/dev/null | head -1)
+        fi
+        if [ -z "$CLAUDE_BIN" ] && [ -d "$HOME/.claude" ]; then
+          CLAUDE_BIN=$(find "$HOME/.claude" -name "claude" -type f -executable 2>/dev/null | head -1)
+        fi
+        if [ -z "$CLAUDE_BIN" ] && [ -f "$HOME/.local/bin/claude" ]; then
+          CLAUDE_BIN=$(readlink -f "$HOME/.local/bin/claude" 2>/dev/null || echo "$HOME/.local/bin/claude")
+        fi
+
+        if [ -z "$CLAUDE_BIN" ]; then
+          echo "Warning: Could not find Claude binary to patch for NixOS"
+          exit 0
+        fi
+
+        echo "Found Claude binary at: $CLAUDE_BIN"
+
+        # Find the correct dynamic linker from the Nix store
+        INTERP=""
+        case "$(uname -m)" in
+          x86_64|amd64)
+            INTERP=$(find /nix/store -maxdepth 4 -path "*/glibc-*/lib/ld-linux-x86-64.so.2" -type f 2>/dev/null | sort | tail -1)
+            ;;
+          aarch64|arm64)
+            INTERP=$(find /nix/store -maxdepth 4 -path "*/glibc-*/lib/ld-linux-aarch64.so.1" -type f 2>/dev/null | sort | tail -1)
+            ;;
+        esac
+
+        if [ -z "$INTERP" ]; then
+          echo "Error: Could not find glibc dynamic linker in /nix/store"
+          echo "Ensure glibc is available in your NixOS environment"
+          exit 1
+        fi
+
+        echo "Using dynamic linker: $INTERP"
+
+        # Patch all Claude binaries found in the installation directory
+        CLAUDE_DIR=$(dirname "$CLAUDE_BIN")
+        find "$CLAUDE_DIR" -type f -executable -print0 2>/dev/null | while IFS= read -r -d '' bin; do
+          # Only patch ELF binaries (skip scripts and other files)
+          if file "$bin" 2>/dev/null | grep -q "ELF"; then
+            echo "Patching: $bin"
+            patchelf --set-interpreter "$INTERP" "$bin" 2>/dev/null || echo "Warning: Failed to patch $bin"
+          fi
+        done
+
+        echo "Successfully patched Claude Code binaries for NixOS"
+
+        # Verify the binary runs
+        if claude --version &> /dev/null; then
+          echo "Verification successful: $(claude --version)"
+        else
+          echo "Warning: Patched binary verification failed, but continuing..."
+        fi
+
     - name: Run Claude Code Action
       shell: bash
       id: run_claude
