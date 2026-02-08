@@ -126,6 +126,14 @@ runs:
         if [ -z "$PATH_TO_CLAUDE_CODE_EXECUTABLE" ]; then
           CLAUDE_CODE_VERSION="2.1.37"
           echo "Installing Claude Code v${CLAUDE_CODE_VERSION}..."
+
+          # Detect if we're on NixOS
+          IS_NIXOS=false
+          if [ -f /etc/NIXOS ] || [ -f /run/current-system/nixos-version ]; then
+            IS_NIXOS=true
+            echo "NixOS detected - will patch binary for compatibility"
+          fi
+
           for attempt in 1 2 3; do
             echo "Installation attempt $attempt..."
             if command -v timeout &> /dev/null; then
@@ -141,6 +149,57 @@ runs:
             echo "Installation failed, retrying..."
             sleep 5
           done
+
+          # Patch Claude Code binary for NixOS if needed
+          if [ "$IS_NIXOS" = true ]; then
+            echo "Patching Claude Code binary for NixOS..."
+            CLAUDE_BINARY="$HOME/.local/share/claude/versions/${CLAUDE_CODE_VERSION}/claude"
+
+            if [ -f "$CLAUDE_BINARY" ]; then
+              # Check if patchelf is available
+              if ! command -v patchelf &> /dev/null; then
+                echo "Warning: patchelf not found. Installing via nix-env..."
+                if command -v nix-env &> /dev/null; then
+                  nix-env -iA nixpkgs.patchelf || echo "Failed to install patchelf automatically"
+                fi
+              fi
+
+              if command -v patchelf &> /dev/null; then
+                # Get the NIX_CC path for the dynamic linker
+                if [ -n "$NIX_CC" ]; then
+                  INTERPRETER="${NIX_CC}/nix-support/dynamic-linker"
+                  if [ -f "$INTERPRETER" ]; then
+                    INTERPRETER_PATH=$(cat "$INTERPRETER")
+                    echo "Setting interpreter to: $INTERPRETER_PATH"
+                    patchelf --set-interpreter "$INTERPRETER_PATH" "$CLAUDE_BINARY" || echo "Warning: patchelf failed, binary may not work"
+                  fi
+                else
+                  # Fallback: try to find the dynamic linker in common NixOS locations
+                  for ld_path in /nix/store/*-glibc-*/lib/ld-linux-*.so.2; do
+                    if [ -f "$ld_path" ]; then
+                      echo "Setting interpreter to: $ld_path"
+                      patchelf --set-interpreter "$ld_path" "$CLAUDE_BINARY" || echo "Warning: patchelf failed, binary may not work"
+                      break
+                    fi
+                  done
+                fi
+
+                # Also try to set RPATH for library dependencies
+                if [ -n "$NIX_CC" ]; then
+                  LIB_PATH="${NIX_CC}/lib"
+                  if [ -d "$LIB_PATH" ]; then
+                    patchelf --set-rpath "$LIB_PATH" "$CLAUDE_BINARY" 2>/dev/null || true
+                  fi
+                fi
+              else
+                echo "Warning: patchelf not available. The binary may not work on NixOS."
+                echo "Please install patchelf with: nix-env -iA nixpkgs.patchelf"
+              fi
+            else
+              echo "Warning: Claude binary not found at expected location: $CLAUDE_BINARY"
+            fi
+          fi
+
           echo "Claude Code installed successfully"
         else
           echo "Using custom Claude Code executable: $PATH_TO_CLAUDE_CODE_EXECUTABLE"
